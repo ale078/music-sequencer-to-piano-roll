@@ -1,0 +1,41 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Interactive Music Tool</title>
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body>
+    <main class="app">
+      <h1>Music Composition Tool</h1>
+      <p class="subtitle">Week 1 prototype: play single notes in the browser</p>
+
+      <section class="panel">
+        <label for="noteInput">Note</label>
+        <input
+          id="noteInput"
+          type="text"
+          placeholder="Example: C4, D#4, A4"
+          value="A4"
+          autocomplete="off"
+        />
+
+        <div class="buttons">
+          <button id="playButton">Play note</button>
+        </div>
+
+        <p id="status" class="status" aria-live="polite">
+          Ready.
+        </p>
+      </section>
+
+      <section class="panel">
+        <h2>Supported notes</h2>
+        <p>C4, C#4, D4, D#4, E4, F4, F#4, G4, G#4, A4, A#4, B4</p>
+      </section>
+    </main>
+
+    <script src="app.js"></script>
+  </body>
+</html>
