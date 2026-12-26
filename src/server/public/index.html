@@ -3,39 +3,76 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Interactive Music Tool</title>
+    <title>Offline Step Sequencer</title>
     <link rel="stylesheet" href="styles.css" />
   </head>
   <body>
     <main class="app">
-      <h1>Music Composition Tool</h1>
-      <p class="subtitle">Week 1 prototype: play single notes in the browser</p>
+      <h1>Offline Step Sequencer</h1>
+      <p class="subtitle">Prototype: browser-based step sequencer with timing metrics</p>
 
-      <section class="panel">
-        <label for="noteInput">Note</label>
-        <input
-          id="noteInput"
-          type="text"
-          placeholder="Example: C4, D#4, A4"
-          value="A4"
-          autocomplete="off"
-        />
+      <section class="panel controls">
+        <button id="playButton" type="button">Play</button>
+        <button id="stopButton" type="button">Stop</button>
+        <button id="clearButton" type="button">Clear</button>
 
-        <div class="buttons">
-          <button id="playButton">Play note</button>
-        </div>
+        <label for="bpmInput">BPM</label>
+        <input id="bpmInput" type="number" min="40" max="240" value="120" />
 
-        <p id="status" class="status" aria-live="polite">
-          Ready.
-        </p>
+        <label for="waveformSelect">Waveform</label>
+        <select id="waveformSelect">
+          <option value="sine">Sine</option>
+          <option value="square">Square</option>
+          <option value="triangle">Triangle</option>
+          <option value="sawtooth">Sawtooth</option>
+        </select>
+
+        <span id="status" class="status">Ready.</span>
       </section>
 
       <section class="panel">
-        <h2>Supported notes</h2>
-        <p>C4, C#4, D4, D#4, E4, F4, F#4, G4, G#4, A4, A#4, B4</p>
+        <div class="sequencer-wrapper">
+          <div id="sequencer"></div>
+        </div>
+      </section>
+
+      <section class="panel">
+        <h2>Timing Metrics</h2>
+        <div class="metrics-grid">
+          <div class="metric-card">
+            <span class="metric-label">Tick count</span>
+            <span id="metricTickCount" class="metric-value">0</span>
+          </div>
+          <div class="metric-card">
+            <span class="metric-label">Expected interval</span>
+            <span id="metricExpectedInterval" class="metric-value">0 ms</span>
+          </div>
+          <div class="metric-card">
+            <span class="metric-label">Last interval</span>
+            <span id="metricLastInterval" class="metric-value">0 ms</span>
+          </div>
+          <div class="metric-card">
+            <span class="metric-label">Average error</span>
+            <span id="metricAvgError" class="metric-value">0 ms</span>
+          </div>
+          <div class="metric-card">
+            <span class="metric-label">Min error</span>
+            <span id="metricMinError" class="metric-value">0 ms</span>
+          </div>
+          <div class="metric-card">
+            <span class="metric-label">Max error</span>
+            <span id="metricMaxError" class="metric-value">0 ms</span>
+          </div>
+          <div class="metric-card">
+            <span class="metric-label">Drift</span>
+            <span id="metricDrift" class="metric-value">0 ms</span>
+          </div>
+        </div>
       </section>
     </main>
 
+    <script src="music.js"></script>
+    <script src="sequencer-core.js"></script>
     <script src="app.js"></script>
   </body>
 </html>

@@ -1,20 +1,13 @@
 {
-  "name": "interactive-music-tool",
+  "name": "interactive-music-visualizer",
   "version": "1.0.0",
-  "description": "Local browser-based music composition prototype",
+  "description": "Local browser-based music sequencer prototype",
   "main": "server.js",
   "scripts": {
     "start": "node server.js",
-    "dev": "node server.js"
+    "dev": "node server.js",
+    "test": "node --test"
   },
-  "keywords": [
-    "music",
-    "audio",
-    "web-audio",
-    "composer"
-  ],
-  "author": "",
-  "license": "MIT",
   "dependencies": {
     "express": "^4.21.2"
   }
