@@ -7,7 +7,7 @@ const {
   getActiveRowIndicesForStep,
   getNextStep,
   getStepDurationMs
-} = require("../../secuencer-core.js");
+} = require("../src/server/public/sequencer-core.js");
 
 test("createEmptyPattern creates correct dimensions", () => {
   const pattern = createEmptyPattern(3, 4);

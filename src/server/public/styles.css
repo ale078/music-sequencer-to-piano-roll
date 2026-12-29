@@ -121,3 +121,105 @@ select {
   overflow-y: hidden;
   width: 100%;
 }
+.step-cell.note-start {
+  background: #f59e0b;
+}
+
+.step-cell.note-continue {
+  background: #fbbf24;
+}
+/**
+ * Sequencer layout
+ *
+ * The wrapper allows horizontal scrolling when the full step grid
+ * does not fit the viewport width.
+ */
+.sequencer-wrapper {
+  overflow-x: auto;
+  overflow-y: hidden;
+  width: 100%;
+}
+
+/**
+ * The sequencer grid width is driven from app.js through
+ * gridTemplateColumns so it can adapt to STEP_COUNT.
+ */
+#sequencer {
+  display: grid;
+  gap: 6px;
+  align-items: center;
+  width: max-content;
+}
+
+/**
+ * Row and column labels.
+ */
+.note-label {
+  font-weight: bold;
+  color: #f8fafc;
+  min-width: 100px;
+}
+
+/**
+ * Base appearance for every step cell.
+ */
+.step-cell {
+  width: 64px;
+  height: 48px;
+  border: 1px solid #64748b;
+  border-radius: 8px;
+  background: #334155;
+  cursor: pointer;
+  transition: background 0.12s ease, transform 0.05s ease, box-shadow 0.12s ease;
+}
+
+/**
+ * Small hover feedback.
+ */
+.step-cell:hover {
+  transform: scale(1.02);
+}
+
+/**
+ * Generic active state for occupied cells.
+ */
+.step-cell.active {
+  background: #f59e0b;
+}
+
+/**
+ * The first cell of a note block.
+ *
+ * This one gets the strongest color so the eye can identify
+ * where the note begins.
+ */
+.step-cell.note-start {
+  background: #f59e0b;
+  border-color: #fbbf24;
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.08);
+}
+
+/**
+ * Continuation cells of a note block.
+ *
+ * Slightly lighter so they still read as connected to the start,
+ * while preserving the sense of note direction.
+ */
+.step-cell.note-continue {
+  background: #fbbf24;
+  border-color: #fcd34d;
+  border-top-left-radius: 4px;
+  border-bottom-left-radius: 4px;
+  border-top-right-radius: 4px;
+  border-bottom-right-radius: 4px;
+}
+
+/**
+ * Current playhead highlight.
+ *
+ * This remains visible even on occupied cells.
+ */
+.step-cell.current-step {
+  outline: 3px solid #22c55e;
+  outline-offset: -3px;
+}

@@ -9,7 +9,9 @@
   <body>
     <main class="app">
       <h1>Offline Step Sequencer</h1>
-      <p class="subtitle">Prototype: browser-based step sequencer with timing metrics</p>
+      <p class="subtitle">
+        Prototype: browser-based step sequencer with timing metrics
+      </p>
 
       <section class="panel controls">
         <button id="playButton" type="button">Play</button>
@@ -25,6 +27,13 @@
           <option value="square">Square</option>
           <option value="triangle">Triangle</option>
           <option value="sawtooth">Sawtooth</option>
+        </select>
+
+        <label for="noteLengthSelect">Length</label>
+        <select id="noteLengthSelect">
+          <option value="1">1 step</option>
+          <option value="2">2 steps</option>
+          <option value="4">4 steps</option>
         </select>
 
         <span id="status" class="status">Ready.</span>
@@ -73,6 +82,7 @@
 
     <script src="music.js"></script>
     <script src="sequencer-core.js"></script>
+    <script src="piano-roll-core.js"></script>
     <script src="app.js"></script>
   </body>
 </html>

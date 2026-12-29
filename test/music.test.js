@@ -5,7 +5,7 @@ const {
   noteNameToMidi,
   midiToFrequency,
   noteNameToFrequency
-} = require("../../music.js");
+} = require("../src/server/public/music.js");
 
 test("A4 maps to MIDI 69", () => {
   assert.equal(noteNameToMidi("A4"), 69);

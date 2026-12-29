@@ -1,17 +1,9 @@
 /**
- * Browser UI layer for the step sequencer.
+ * Browser UI layer for the sequencer.
  *
- * Responsibilities:
- * - render the sequencer grid
- * - react to user input
- * - schedule note playback using Web Audio
- * - delegate musical math and pattern logic to helper modules
- * - measure timer accuracy for the current scheduler
- * - persist the pattern locally through localStorage
- *
- * This version uses setInterval only as a polling mechanism.
- * Actual step execution is driven by an ideal session clock,
- * which reduces accumulated drift.
+ * This version keeps the grid-like UI, but internally stores music as
+ * note events instead of a boolean matrix. That is the first real bridge
+ * toward a piano-roll model.
  */
 
 (() => {
@@ -21,6 +13,7 @@
   const clearButton = document.getElementById("clearButton");
   const bpmInput = document.getElementById("bpmInput");
   const waveformSelect = document.getElementById("waveformSelect");
+  const noteLengthSelect = document.getElementById("noteLengthSelect");
   const statusEl = document.getElementById("status");
 
   const metricTickCountEl = document.getElementById("metricTickCount");
@@ -31,12 +24,7 @@
   const metricMaxErrorEl = document.getElementById("metricMaxError");
   const metricDriftEl = document.getElementById("metricDrift");
 
-  /**
-   * localStorage key used to persist the current pattern.
-   *
-   * Keeping this in one place makes future migrations easier.
-   */
-  const PATTERN_STORAGE_KEY = "offline-step-sequencer-pattern-v1";
+  const NOTE_EVENTS_STORAGE_KEY = "offline-step-sequencer-note-events-v1";
 
   if (
     !sequencerEl ||
@@ -45,6 +33,7 @@
     !clearButton ||
     !bpmInput ||
     !waveformSelect ||
+    !noteLengthSelect ||
     !statusEl ||
     !metricTickCountEl ||
     !metricExpectedIntervalEl ||
@@ -65,14 +54,20 @@
     throw new Error("SequencerCore is not available. Check that sequencer-core.js is loading correctly.");
   }
 
+  if (!window.PianoRollCore) {
+    throw new Error("PianoRollCore is not available. Check that piano-roll-core.js is loading correctly.");
+  }
+
   const { noteNameToFrequency } = window.MusicTools;
+  const { getNextStep, getStepDurationMs } = window.SequencerCore;
   const {
-    createEmptyPattern,
-    toggleCell,
-    getActiveRowIndicesForStep,
-    getNextStep,
-    getStepDurationMs
-  } = window.SequencerCore;
+    createNote,
+    isValidNote,
+    findNoteAtPosition,
+    getNotesStartingAtStep,
+    toggleNoteAtPosition,
+    resizeNote
+  } = window.PianoRollCore;
 
   const NOTES = [
     { name: "C5", freq: noteNameToFrequency("C5") },
@@ -85,50 +80,26 @@
     { name: "C4", freq: noteNameToFrequency("C4") }
   ];
 
-  /**
-   * The sequencer now uses 16 steps, which is a much more useful musical grid
-   * than 8 for loop creation.
-   */
+  const ALLOWED_PITCHES = NOTES.map((note) => note.name);
+
   const STEP_COUNT = 16;
   const STEPS_PER_BEAT = 4;
-
-  /**
-   * Polling interval for the scheduler loop.
-   *
-   * Smaller values reduce scheduler latency at the cost of more wakeups.
-   * 25 ms is a reasonable starting point for this prototype.
-   */
   const SCHEDULER_POLL_MS = 25;
 
-  let pattern = loadPatternFromStorage() ?? createEmptyPattern(NOTES.length, STEP_COUNT);
+  let noteEvents = loadNoteEventsFromStorage() ?? [];
   let currentStep = 0;
   let isPlaying = false;
   let intervalId = null;
   let audioContext = null;
+  let nextNoteId = computeNextNoteId(noteEvents);
 
-  /**
-   * Scheduler state based on an ideal session clock.
-   *
-   * sessionStartTimeMs:
-   *   Absolute timestamp of the first step in the session.
-   *
-   * nextStepDueTimeMs:
-   *   Absolute timestamp when the next step should fire.
-   *
-   * This lets us compare real time against the ideal schedule
-   * without chaining timing errors from one tick to the next.
-   */
   let schedulerState = createEmptySchedulerState();
-
-  /**
-   * Timing statistics for the current playback session.
-   */
   let timingStats = createEmptyTimingStats();
 
   /**
    * Creates a fresh scheduler state object.
    *
-   * @returns {object}
+   * @returns {{sessionStartTimeMs: number, nextStepDueTimeMs: number}}
    */
   function createEmptySchedulerState() {
     return {
@@ -157,6 +128,15 @@
   }
 
   /**
+   * Reads the note length selected in the UI.
+   *
+   * @returns {number}
+   */
+  function readSelectedNoteLength() {
+    return Number(noteLengthSelect.value) || 1;
+  }
+
+  /**
    * Formats a number as milliseconds for display.
    *
    * @param {number} value
@@ -173,51 +153,78 @@
   /**
    * Updates the UI status text.
    *
-   * @param {string} message - Status message to display.
+   * @param {string} message
    */
   function setStatus(message) {
     statusEl.textContent = message;
   }
 
   /**
-   * Returns true when a loaded value matches the expected pattern shape.
+   * Generates the next note id for newly created events.
    *
-   * This protects the app from corrupted or outdated localStorage payloads.
+   * @param {Array<{id: string}>} notes
+   * @returns {number}
+   */
+  function computeNextNoteId(notes) {
+    let maxId = 0;
+
+    for (const note of notes) {
+      const match = /^note-(\d+)$/.exec(note.id);
+
+      if (match) {
+        maxId = Math.max(maxId, Number(match[1]));
+      }
+    }
+
+    return maxId + 1;
+  }
+
+  /**
+   * Creates a new note event at the given pitch and step.
    *
-   * @param {unknown} candidate - Parsed value from storage.
+   * The created note uses the currently selected length from the UI.
+   *
+   * @param {string} pitch
+   * @param {number} step
+   * @returns {{id: string, pitch: string, startStep: number, length: number}}
+   */
+  function makeNewNote(pitch, step) {
+    const note = createNote({
+      id: `note-${nextNoteId}`,
+      pitch,
+      startStep: step,
+      length: readSelectedNoteLength()
+    });
+
+    nextNoteId += 1;
+    return note;
+  }
+
+  /**
+   * Returns true when a parsed value is a valid note event collection
+   * for the current editor configuration.
+   *
+   * @param {unknown} candidate
    * @returns {boolean}
    */
-  function isValidStoredPattern(candidate) {
+  function isValidStoredNoteEvents(candidate) {
     if (!Array.isArray(candidate)) {
       return false;
     }
 
-    if (candidate.length !== NOTES.length) {
-      return false;
-    }
-
-    return candidate.every((row) => {
-      return (
-        Array.isArray(row) &&
-        row.length === STEP_COUNT &&
-        row.every((cell) => typeof cell === "boolean")
-      );
+    return candidate.every((note) => {
+      return isValidNote(note, STEP_COUNT, ALLOWED_PITCHES);
     });
   }
 
   /**
-   * Loads a saved pattern from localStorage.
+   * Loads note events from localStorage.
    *
-   * Returns null when:
-   * - there is no saved pattern
-   * - the saved data is invalid
-   * - storage access fails
-   *
-   * @returns {boolean[][] | null}
+   * @returns {Array | null}
    */
-  function loadPatternFromStorage() {
+  function loadNoteEventsFromStorage() {
     try {
-      const raw = window.localStorage.getItem(PATTERN_STORAGE_KEY);
+      const raw = window.localStorage.getItem(NOTE_EVENTS_STORAGE_KEY);
 
       if (!raw) {
         return null;
@@ -225,28 +232,29 @@
 
       const parsed = JSON.parse(raw);
 
-      if (!isValidStoredPattern(parsed)) {
-        console.warn("Ignoring invalid stored pattern.");
+      if (!isValidStoredNoteEvents(parsed)) {
+        console.warn("Ignoring invalid stored note events.");
         return null;
       }
 
       return parsed;
     } catch (error) {
-      console.warn("Failed to load pattern from storage.", error);
+      console.warn("Failed to load note events from storage.", error);
       return null;
     }
   }
 
   /**
-   * Saves the current pattern to localStorage.
-   *
-   * Failures are logged but do not break the app.
+   * Saves the current note event collection to localStorage.
    */
-  function savePatternToStorage() {
+  function saveNoteEventsToStorage() {
     try {
-      window.localStorage.setItem(PATTERN_STORAGE_KEY, JSON.stringify(pattern));
+      window.localStorage.setItem(
+        NOTE_EVENTS_STORAGE_KEY,
+        JSON.stringify(noteEvents)
+      );
     } catch (error) {
-      console.warn("Failed to save pattern to storage.", error);
+      console.warn("Failed to save note events to storage.", error);
     }
   }
 
@@ -273,11 +281,7 @@
   }
 
   /**
-   * Reads the current BPM value from the UI and converts it into
-   * one step duration in milliseconds.
-   *
-   * With 16 steps and 4 steps per beat, the grid behaves like
-   * a standard 16-step sequencer in 4/4 time.
+   * Reads the current BPM value and converts it into step duration.
    *
    * @returns {number}
    */
@@ -287,9 +291,9 @@
   }
 
   /**
-   * Resets timing measurement state for a new playback run.
+   * Resets timing measurement state for a new playback session.
    *
-   * @param {number} sessionStartTimeMs - Timestamp used as the ideal session origin.
+   * @param {number} sessionStartTimeMs
    */
   function resetTimingStats(sessionStartTimeMs) {
     timingStats = createEmptyTimingStats();
@@ -299,9 +303,9 @@
   }
 
   /**
-   * Resets scheduler state for a new playback run.
+   * Resets scheduler state for a new playback session.
    *
-   * @param {number} sessionStartTimeMs - Timestamp of the first due step.
+   * @param {number} sessionStartTimeMs
    */
   function resetSchedulerState(sessionStartTimeMs) {
     schedulerState = createEmptySchedulerState();
@@ -312,11 +316,8 @@
   /**
    * Records one executed sequencer step and updates timing metrics.
    *
-   * The ideal schedule comes from schedulerState and sessionStartTimeMs,
-   * not from the previous real tick. This makes drift measurement more faithful.
-   *
-   * @param {number} actualTimeMs - Real execution time.
-   * @param {number} idealTimeMs - Ideal due time for this step.
+   * @param {number} actualTimeMs
+   * @param {number} idealTimeMs
    */
   function recordStepExecution(actualTimeMs, idealTimeMs) {
     timingStats.tickCount += 1;
@@ -375,13 +376,15 @@
   }
 
   /**
-   * Plays one oscillator note with a short envelope.
+   * Plays one note frequency with a duration derived from the note length.
    *
-   * @param {number} frequency - Frequency in Hz.
+   * @param {number} frequency
+   * @param {number} noteLengthInSteps
    */
-  function playFrequency(frequency) {
+  function playFrequency(frequency, noteLengthInSteps) {
     const ctx = getAudioContext();
     const now = ctx.currentTime;
+    const durationSeconds = (readStepDurationMs() * noteLengthInSteps) / 1000;
 
     const oscillator = ctx.createOscillator();
     const gainNode = ctx.createGain();
@@ -391,20 +394,106 @@
 
     gainNode.gain.setValueAtTime(0.0001, now);
     gainNode.gain.exponentialRampToValueAtTime(0.25, now + 0.01);
-    gainNode.gain.exponentialRampToValueAtTime(0.0001, now + 0.18);
+    gainNode.gain.exponentialRampToValueAtTime(
+      0.0001,
+      now + Math.max(0.03, durationSeconds)
+    );
 
     oscillator.connect(gainNode);
     gainNode.connect(ctx.destination);
 
     oscillator.start(now);
-    oscillator.stop(now + 0.20);
+    oscillator.stop(now + Math.max(0.04, durationSeconds));
   }
 
   /**
-   * Renders the sequencer grid from the current pattern state.
+   * Returns the frequency in Hz for a pitch name.
+   *
+   * @param {string} pitch
+   * @returns {number}
+   */
+  function getFrequencyForPitch(pitch) {
+    const note = NOTES.find((item) => item.name === pitch);
+
+    if (!note) {
+      throw new Error(`Unknown pitch: ${pitch}`);
+    }
+
+    return note.freq;
+  }
+
+  /**
+   * Handles note editing interactions for a clicked cell.
+   *
+   * Behavior:
+   * - normal click on empty cell: create note
+   * - normal click on occupied cell: remove note
+   * - Shift + click on occupied cell: extend note by 1 step
+   * - Alt + click on occupied cell: shrink note by 1 step
+   *
+   * @param {MouseEvent} event
+   * @param {string} pitch
+   * @param {number} step
+   */
+  function handleCellClick(event, pitch, step) {
+    const existingNote = findNoteAtPosition(noteEvents, pitch, step);
+
+    try {
+      if (existingNote && event.shiftKey) {
+        noteEvents = resizeNote(
+          noteEvents,
+          existingNote.id,
+          existingNote.length + 1,
+          STEP_COUNT,
+          ALLOWED_PITCHES
+        );
+        saveNoteEventsToStorage();
+        renderSequencer();
+        setStatus("Note length increased.");
+        return;
+      }
+
+      if (existingNote && event.altKey) {
+        noteEvents = resizeNote(
+          noteEvents,
+          existingNote.id,
+          existingNote.length - 1,
+          STEP_COUNT,
+          ALLOWED_PITCHES
+        );
+        saveNoteEventsToStorage();
+        renderSequencer();
+        setStatus("Note length decreased.");
+        return;
+      }
+
+      noteEvents = toggleNoteAtPosition(
+        noteEvents,
+        pitch,
+        step,
+        makeNewNote,
+        STEP_COUNT,
+        ALLOWED_PITCHES
+      );
+
+      saveNoteEventsToStorage();
+      renderSequencer();
+    } catch (error) {
+      console.warn(error);
+      setStatus(error.message);
+    }
+  }
+
+  /**
+   * Renders the current event collection using the existing step grid UI.
+   *
+   * A cell is shown as active when any note occupies that pitch/step position.
+   * Notes that start at the current cell receive "note-start", while cells
+   * covered by the rest of the note receive "note-continue".
    */
   function renderSequencer() {
     sequencerEl.innerHTML = "";
+    sequencerEl.style.gridTemplateColumns = `100px repeat(${STEP_COUNT}, 64px)`;
 
     const topLeftSpacer = document.createElement("div");
     sequencerEl.appendChild(topLeftSpacer);
@@ -417,30 +506,36 @@
       sequencerEl.appendChild(header);
     }
 
-    NOTES.forEach((note, rowIndex) => {
+    NOTES.forEach((noteRow) => {
       const label = document.createElement("div");
       label.className = "note-label";
-      label.textContent = note.name;
+      label.textContent = noteRow.name;
       sequencerEl.appendChild(label);
 
       for (let step = 0; step < STEP_COUNT; step += 1) {
         const cell = document.createElement("button");
         cell.type = "button";
         cell.className = "step-cell";
-        cell.setAttribute("aria-label", `${note.name} step ${step + 1}`);
+        cell.setAttribute("aria-label", `${noteRow.name} step ${step + 1}`);
 
-        if (pattern[rowIndex][step]) {
+        const occupyingNote = findNoteAtPosition(noteEvents, noteRow.name, step);
+
+        if (occupyingNote) {
           cell.classList.add("active");
+
+          if (occupyingNote.startStep === step) {
+            cell.classList.add("note-start");
+          } else {
+            cell.classList.add("note-continue");
+          }
         }
 
         if (step === currentStep && isPlaying) {
           cell.classList.add("current-step");
         }
 
-        cell.addEventListener("click", () => {
-          pattern = toggleCell(pattern, rowIndex, step);
-          savePatternToStorage();
-          renderSequencer();
+        cell.addEventListener("click", (event) => {
+          handleCellClick(event, noteRow.name, step);
         });
 
         sequencerEl.appendChild(cell);
@@ -451,16 +546,21 @@
   /**
    * Executes the current sequencer step and advances the playhead.
    *
-   * @param {number} actualTimeMs - Real execution time.
-   * @param {number} idealTimeMs - Ideal due time for this step.
+   * Playback now uses note events:
+   * - notes are queried by start step
+   * - each note's pitch is converted to frequency
+   * - note length affects audible duration
    */
   function executeStep(actualTimeMs, idealTimeMs) {
     recordStepExecution(actualTimeMs, idealTimeMs);
 
-    const activeRows = getActiveRowIndicesForStep(pattern, currentStep);
+    const notesStartingNow = getNotesStartingAtStep(noteEvents, currentStep);
 
-    for (const rowIndex of activeRows) {
-      playFrequency(NOTES[rowIndex].freq);
+    for (const noteEvent of notesStartingNow) {
+      playFrequency(
+        getFrequencyForPitch(noteEvent.pitch),
+        noteEvent.length
+      );
     }
 
     renderSequencer();
@@ -470,10 +570,8 @@
   /**
    * Polling function used by setInterval.
    *
-   * Instead of assuming "one poll = one step", this compares real time
-   * against the ideal due time and executes any overdue steps.
-   *
-   * A safety cap avoids runaway loops if the tab stalls for too long.
+   * The scheduler checks real time against the ideal due time
+   * and executes overdue steps without chaining drift.
    */
   function schedulerPoll() {
     if (!isPlaying) {
@@ -523,7 +621,7 @@
   }
 
   /**
-   * Starts loop playback using an ideal time reference.
+   * Starts loop playback using the ideal session clock.
    *
    * @returns {Promise<void>}
    */
@@ -561,11 +659,12 @@
   }
 
   /**
-   * Clears the pattern, persists it, and resets the playhead.
+   * Clears all note events, persists the empty collection,
+   * and resets the playhead.
    */
   function clearPattern() {
-    pattern = createEmptyPattern(NOTES.length, STEP_COUNT);
-    savePatternToStorage();
+    noteEvents = [];
+    saveNoteEventsToStorage();
 
     currentStep = 0;
     setStatus("Pattern cleared.");
@@ -573,10 +672,10 @@
   }
 
   /**
-   * Rebuilds scheduling state after a BPM change while preserving playback.
+   * Restarts scheduling state after a BPM change.
    *
    * For measurement clarity, changing BPM during playback starts
-   * a fresh timing session from the current moment.
+   * a fresh timing session.
    */
   function restartSchedulerWithCurrentTempo() {
     const restartTimeMs = performance.now();
@@ -609,6 +708,10 @@
 
   waveformSelect.addEventListener("change", () => {
     setStatus(`Waveform: ${waveformSelect.value}.`);
+  });
+
+  noteLengthSelect.addEventListener("change", () => {
+    setStatus(`Note length set to ${noteLengthSelect.value} step(s).`);
   });
 
   timingStats.expectedIntervalMs = readStepDurationMs();
