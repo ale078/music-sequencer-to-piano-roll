@@ -223,3 +223,10 @@ select {
   outline: 3px solid #22c55e;
   outline-offset: -3px;
 }
+.note-start {
+  border-left: 3px solid rgba(255, 255, 255, 0.9);
+}
+
+.note-continue {
+  opacity: 0.85;
+}

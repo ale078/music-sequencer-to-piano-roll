@@ -7,11 +7,16 @@ const {
   noteOccupiesStep,
   findNoteAtPosition,
   getNotesStartingAtStep,
+  getNoteById,
   notesOverlap,
   sortNotes,
+  hasOverlappingNote,
   addNote,
   removeNote,
+  updateNote,
   resizeNote,
+  moveNote,
+  changeNotePitch,
   toggleNoteAtPosition
 } = require("../src/server/public/piano-roll-core.js");
 
@@ -91,6 +96,23 @@ test("getNotesStartingAtStep returns notes starting at the exact step", () => {
   assert.deepEqual(result, ["n1", "n2"]);
 });
 
+test("getNoteById returns the matching note", () => {
+  const notes = [
+    createNote({ id: "n1", pitch: "C4", startStep: 0, length: 2 }),
+    createNote({ id: "n2", pitch: "E4", startStep: 4, length: 3 })
+  ];
+
+  assert.equal(getNoteById(notes, "n2")?.id, "n2");
+});
+
+test("getNoteById returns null when note does not exist", () => {
+  const notes = [
+    createNote({ id: "n1", pitch: "C4", startStep: 0, length: 2 })
+  ];
+
+  assert.equal(getNoteById(notes, "missing"), null);
+});
+
 test("notesOverlap detects overlap correctly", () => {
   const a = createNote({ id: "n1", pitch: "C4", startStep: 2, length: 3 });
   const b = createNote({ id: "n2", pitch: "C4", startStep: 4, length: 2 });
@@ -98,6 +120,51 @@ test("notesOverlap detects overlap correctly", () => {
 
   assert.equal(notesOverlap(a, b), true);
   assert.equal(notesOverlap(a, c), false);
+});
+
+test("hasOverlappingNote returns true for overlap on same pitch", () => {
+  const notes = [
+    createNote({ id: "n1", pitch: "C4", startStep: 2, length: 3 })
+  ];
+
+  const candidate = createNote({
+    id: "n2",
+    pitch: "C4",
+    startStep: 4,
+    length: 2
+  });
+
+  assert.equal(hasOverlappingNote(notes, candidate), true);
+});
+
+test("hasOverlappingNote returns false for different pitch", () => {
+  const notes = [
+    createNote({ id: "n1", pitch: "C4", startStep: 2, length: 3 })
+  ];
+
+  const candidate = createNote({
+    id: "n2",
+    pitch: "E4",
+    startStep: 4,
+    length: 2
+  });
+
+  assert.equal(hasOverlappingNote(notes, candidate), false);
+});
+
+test("hasOverlappingNote ignores the provided note id", () => {
+  const notes = [
+    createNote({ id: "n1", pitch: "C4", startStep: 2, length: 3 })
+  ];
+
+  const candidate = createNote({
+    id: "n1",
+    pitch: "C4",
+    startStep: 2,
+    length: 3
+  });
+
+  assert.equal(hasOverlappingNote(notes, candidate, "n1"), false);
 });
 
 test("sortNotes sorts by step, pitch and id", () => {
@@ -164,6 +231,51 @@ test("removeNote removes a note by id", () => {
   assert.deepEqual(next.map((note) => note.id), ["n2"]);
 });
 
+test("updateNote replaces a note with a valid updated version", () => {
+  const notes = [
+    createNote({ id: "n1", pitch: "C4", startStep: 2, length: 2 })
+  ];
+
+  const next = updateNote(
+    notes,
+    createNote({ id: "n1", pitch: "C4", startStep: 4, length: 3 }),
+    STEP_COUNT,
+    ALLOWED_PITCHES
+  );
+
+  assert.equal(next[0].startStep, 4);
+  assert.equal(next[0].length, 3);
+});
+
+test("updateNote rejects update when note does not exist", () => {
+  const notes = [];
+
+  assert.throws(() => {
+    updateNote(
+      notes,
+      createNote({ id: "missing", pitch: "C4", startStep: 1, length: 1 }),
+      STEP_COUNT,
+      ALLOWED_PITCHES
+    );
+  });
+});
+
+test("updateNote rejects overlap on the same pitch", () => {
+  const notes = [
+    createNote({ id: "n1", pitch: "C4", startStep: 2, length: 2 }),
+    createNote({ id: "n2", pitch: "C4", startStep: 5, length: 2 })
+  ];
+
+  assert.throws(() => {
+    updateNote(
+      notes,
+      createNote({ id: "n1", pitch: "C4", startStep: 4, length: 3 }),
+      STEP_COUNT,
+      ALLOWED_PITCHES
+    );
+  });
+});
+
 test("toggleNoteAtPosition adds a note on an empty cell", () => {
   const notes = [];
 
@@ -205,6 +317,7 @@ test("toggleNoteAtPosition removes the occupying note", () => {
 
   assert.deepEqual(next, []);
 });
+
 test("resizeNote increases note length", () => {
   const notes = [
     createNote({ id: "n1", pitch: "C4", startStep: 2, length: 1 })
@@ -254,4 +367,79 @@ test("resizeNote rejects overlap on the same pitch", () => {
   assert.throws(() => {
     resizeNote(notes, "n1", 4, STEP_COUNT, ALLOWED_PITCHES);
   });
+});
+
+test("moveNote changes startStep for a valid move", () => {
+  const notes = [
+    createNote({ id: "n1", pitch: "C4", startStep: 2, length: 2 })
+  ];
+
+  const next = moveNote(notes, "n1", 6, STEP_COUNT, ALLOWED_PITCHES);
+
+  assert.equal(next[0].startStep, 6);
+  assert.equal(next[0].length, 2);
+});
+
+test("moveNote rejects move beyond grid", () => {
+  const notes = [
+    createNote({ id: "n1", pitch: "C4", startStep: 14, length: 2 })
+  ];
+
+  assert.throws(() => {
+    moveNote(notes, "n1", 15, STEP_COUNT, ALLOWED_PITCHES);
+  });
+});
+
+test("moveNote rejects overlap on the same pitch", () => {
+  const notes = [
+    createNote({ id: "n1", pitch: "C4", startStep: 2, length: 2 }),
+    createNote({ id: "n2", pitch: "C4", startStep: 6, length: 2 })
+  ];
+
+  assert.throws(() => {
+    moveNote(notes, "n1", 5, STEP_COUNT, ALLOWED_PITCHES);
+  });
+});
+
+test("changeNotePitch changes pitch when target pitch is free", () => {
+  const notes = [
+    createNote({ id: "n1", pitch: "C4", startStep: 2, length: 2 }),
+    createNote({ id: "n2", pitch: "E4", startStep: 6, length: 2 })
+  ];
+
+  const next = changeNotePitch(
+    notes,
+    "n1",
+    "G4",
+    STEP_COUNT,
+    ALLOWED_PITCHES
+  );
+
+  const updated = next.find((note) => note.id === "n1");
+  assert.equal(updated.pitch, "G4");
+});
+
+test("changeNotePitch rejects overlap on the destination pitch", () => {
+  const notes = [
+    createNote({ id: "n1", pitch: "C4", startStep: 2, length: 3 }),
+    createNote({ id: "n2", pitch: "E4", startStep: 3, length: 2 })
+  ];
+
+  assert.throws(() => {
+    changeNotePitch(notes, "n1", "E4", STEP_COUNT, ALLOWED_PITCHES);
+  });
+});
+test("addNote allows overlap on different pitches", () => {
+  const notes = [
+    createNote({ id: "n1", pitch: "C4", startStep: 2, length: 3 })
+  ];
+
+  const next = addNote(
+    notes,
+    createNote({ id: "n2", pitch: "E4", startStep: 3, length: 2 }),
+    STEP_COUNT,
+    ALLOWED_PITCHES
+  );
+
+  assert.equal(next.length, 2);
 });

@@ -124,7 +124,21 @@ function getNotesStartingAtStep(notes, step) {
 }
 
 /**
+ * Returns the note with the given id, or null if not found.
+ *
+ * @param {object[]} notes
+ * @param {string} noteId
+ * @returns {object | null}
+ */
+function getNoteById(notes, noteId) {
+  return notes.find((note) => note.id === noteId) ?? null;
+}
+
+/**
  * Returns true if two notes overlap in time.
+ *
+ * Uses a half-open interval:
+ * [startStep, startStep + length)
  *
  * @param {{startStep: number, length: number}} a
  * @param {{startStep: number, length: number}} b
@@ -158,6 +172,29 @@ function sortNotes(notes) {
 }
 
 /**
+ * Returns true if the candidate overlaps any other note
+ * on the same pitch.
+ *
+ * @param {object[]} notes
+ * @param {object} candidate
+ * @param {string | null} ignoredNoteId
+ * @returns {boolean}
+ */
+function hasOverlappingNote(notes, candidate, ignoredNoteId = null) {
+  for (const existing of notes) {
+    if (ignoredNoteId !== null && existing.id === ignoredNoteId) {
+      continue;
+    }
+
+    if (existing.pitch === candidate.pitch && notesOverlap(existing, candidate)) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+/**
  * Adds a note to the collection after validation.
  *
  * @param {object[]} notes
@@ -176,10 +213,8 @@ function addNote(notes, note, stepCount, allowedPitches) {
     throw new Error(`Duplicate note id: ${note.id}`);
   }
 
-  for (const existing of notes) {
-    if (existing.pitch === note.pitch && notesOverlap(existing, note)) {
-      throw new Error("Cannot add overlapping note on the same pitch.");
-    }
+  if (hasOverlappingNote(notes, note)) {
+    throw new Error("Cannot add overlapping note on the same pitch.");
   }
 
   return sortNotes([...notes, note]);
@@ -197,14 +232,39 @@ function removeNote(notes, noteId) {
 }
 
 /**
+ * Replaces an existing note after validation.
+ *
+ * @param {object[]} notes
+ * @param {object} updatedNote
+ * @param {number} stepCount
+ * @param {string[]} allowedPitches
+ * @returns {object[]}
+ * @throws {Error}
+ */
+function updateNote(notes, updatedNote, stepCount, allowedPitches) {
+  const existing = getNoteById(notes, updatedNote.id);
+
+  if (!existing) {
+    throw new Error(`Note not found: ${updatedNote.id}`);
+  }
+
+  if (!isValidNote(updatedNote, stepCount, allowedPitches)) {
+    throw new Error("Invalid updated note.");
+  }
+
+  if (hasOverlappingNote(notes, updatedNote, updatedNote.id)) {
+    throw new Error("Cannot update note into overlap on the same pitch.");
+  }
+
+  const next = notes.map((note) =>
+    note.id === updatedNote.id ? updatedNote : note
+  );
+
+  return sortNotes(next);
+}
+
+/**
  * Resizes an existing note by changing only its length.
- *
- * Rules:
- * - the note must remain inside the grid
- * - the note must still be valid
- * - the resized note may not overlap another note of the same pitch
- *
- * Returns a new notes array and never mutates the input.
  *
  * @param {object[]} notes
  * @param {string} noteId
@@ -212,36 +272,82 @@ function removeNote(notes, noteId) {
  * @param {number} stepCount
  * @param {string[]} allowedPitches
  * @returns {object[]}
- * @throws {Error} If the note is not found or the new size is invalid.
+ * @throws {Error}
  */
 function resizeNote(notes, noteId, newLength, stepCount, allowedPitches) {
-  const target = notes.find((note) => note.id === noteId);
+  const target = getNoteById(notes, noteId);
 
   if (!target) {
     throw new Error(`Note not found: ${noteId}`);
   }
 
-  const resized = {
-    ...target,
-    length: newLength
-  };
+  return updateNote(
+    notes,
+    {
+      ...target,
+      length: newLength
+    },
+    stepCount,
+    allowedPitches
+  );
+}
 
-  if (!isValidNote(resized, stepCount, allowedPitches)) {
-    throw new Error("Invalid resized note.");
+/**
+ * Moves an existing note horizontally by changing only its start step.
+ *
+ * @param {object[]} notes
+ * @param {string} noteId
+ * @param {number} newStartStep
+ * @param {number} stepCount
+ * @param {string[]} allowedPitches
+ * @returns {object[]}
+ * @throws {Error}
+ */
+function moveNote(notes, noteId, newStartStep, stepCount, allowedPitches) {
+  const target = getNoteById(notes, noteId);
+
+  if (!target) {
+    throw new Error(`Note not found: ${noteId}`);
   }
 
-  for (const existing of notes) {
-    if (existing.id === noteId) {
-      continue;
-    }
+  return updateNote(
+    notes,
+    {
+      ...target,
+      startStep: newStartStep
+    },
+    stepCount,
+    allowedPitches
+  );
+}
 
-    if (existing.pitch === resized.pitch && notesOverlap(existing, resized)) {
-      throw new Error("Cannot resize note into overlap on the same pitch.");
-    }
+/**
+ * Changes an existing note's pitch without changing time or length.
+ *
+ * @param {object[]} notes
+ * @param {string} noteId
+ * @param {string} newPitch
+ * @param {number} stepCount
+ * @param {string[]} allowedPitches
+ * @returns {object[]}
+ * @throws {Error}
+ */
+function changeNotePitch(notes, noteId, newPitch, stepCount, allowedPitches) {
+  const target = getNoteById(notes, noteId);
+
+  if (!target) {
+    throw new Error(`Note not found: ${noteId}`);
   }
 
-  const next = notes.map((note) => (note.id === noteId ? resized : note));
-  return sortNotes(next);
+  return updateNote(
+    notes,
+    {
+      ...target,
+      pitch: newPitch
+    },
+    stepCount,
+    allowedPitches
+  );
 }
 
 /**
@@ -279,11 +385,16 @@ const PianoRollCore = {
   noteOccupiesStep,
   findNoteAtPosition,
   getNotesStartingAtStep,
+  getNoteById,
   notesOverlap,
   sortNotes,
+  hasOverlappingNote,
   addNote,
   removeNote,
+  updateNote,
   resizeNote,
+  moveNote,
+  changeNotePitch,
   toggleNoteAtPosition
 };
 

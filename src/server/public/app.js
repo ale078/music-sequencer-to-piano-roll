@@ -66,7 +66,9 @@
     findNoteAtPosition,
     getNotesStartingAtStep,
     toggleNoteAtPosition,
-    resizeNote
+    resizeNote,
+    removeNote,
+    addNote
   } = window.PianoRollCore;
 
   const NOTES = [
@@ -85,13 +87,19 @@
   const STEP_COUNT = 16;
   const STEPS_PER_BEAT = 4;
   const SCHEDULER_POLL_MS = 25;
+  const LOOKAHEAD_MS = 100;
 
   let noteEvents = loadNoteEventsFromStorage() ?? [];
   let currentStep = 0;
   let isPlaying = false;
   let intervalId = null;
   let audioContext = null;
+  let masterGainNode = null;
   let nextNoteId = computeNextNoteId(noteEvents);
+  let selectedNoteId = null;
+  let cellElements = [];
+  let dragState = null;
+  let suppressClickAfterDrag = false;
 
   let schedulerState = createEmptySchedulerState();
   let timingStats = createEmptyTimingStats();
@@ -123,7 +131,7 @@
       errorSumMs: 0,
       minErrorMs: Infinity,
       maxErrorMs: -Infinity,
-      driftMs: 0
+      scheduleLeadMs: 0
     };
   }
 
@@ -325,7 +333,7 @@
     if (timingStats.tickCount === 1) {
       timingStats.lastTickTimeMs = actualTimeMs;
       timingStats.lastIntervalMs = 0;
-      timingStats.driftMs = actualTimeMs - idealTimeMs;
+      timingStats.driftMs = idealTimeMs - actualTimeMs;
       renderTimingStats();
       return;
     }
@@ -338,11 +346,26 @@
     timingStats.errorSumMs += errorMs;
     timingStats.minErrorMs = Math.min(timingStats.minErrorMs, errorMs);
     timingStats.maxErrorMs = Math.max(timingStats.maxErrorMs, errorMs);
-    timingStats.driftMs = actualTimeMs - idealTimeMs;
+    timingStats.driftMs = idealTimeMs - actualTimeMs;
 
     renderTimingStats();
   }
+  /**
+   * Returns the master gain node used as the final output stage.
+   *
+   * @returns {GainNode}
+   */
+  function getMasterGainNode() {
+    const ctx = getAudioContext();
 
+    if (!masterGainNode) {
+      masterGainNode = ctx.createGain();
+      masterGainNode.gain.setValueAtTime(1, ctx.currentTime);
+      masterGainNode.connect(ctx.destination);
+    }
+
+    return masterGainNode;
+  }
   /**
    * Lazily creates the AudioContext only when needed.
    *
@@ -374,36 +397,66 @@
       await ctx.resume();
     }
   }
+  /**
+   * Quickly mutes the master output to suppress already scheduled audio.
+   */
+  function muteMasterOutput() {
+    const ctx = getAudioContext();
+    const master = getMasterGainNode();
+    const now = ctx.currentTime;
 
+    master.gain.cancelScheduledValues(now);
+    master.gain.setValueAtTime(master.gain.value, now);
+    master.gain.exponentialRampToValueAtTime(0.0001, now + 0.01);
+  }
+
+  /**
+   * Restores the master output level after a short mute.
+   */
+  function unmuteMasterOutput() {
+    const ctx = getAudioContext();
+    const master = getMasterGainNode();
+    const now = ctx.currentTime;
+
+    master.gain.cancelScheduledValues(now);
+    master.gain.setValueAtTime(0.0001, now);
+    master.gain.exponentialRampToValueAtTime(1, now + 0.02);
+  }
   /**
    * Plays one note frequency with a duration derived from the note length.
    *
    * @param {number} frequency
    * @param {number} noteLengthInSteps
    */
-  function playFrequency(frequency, noteLengthInSteps) {
+    /**
+   * Plays one note frequency at a scheduled audio time.
+   *
+   * @param {number} frequency
+   * @param {number} noteLengthInSteps
+   * @param {number} startTimeSeconds
+   */
+  function playFrequencyAtTime(frequency, noteLengthInSteps, startTimeSeconds) {
     const ctx = getAudioContext();
-    const now = ctx.currentTime;
     const durationSeconds = (readStepDurationMs() * noteLengthInSteps) / 1000;
 
     const oscillator = ctx.createOscillator();
     const gainNode = ctx.createGain();
 
     oscillator.type = waveformSelect.value;
-    oscillator.frequency.setValueAtTime(frequency, now);
+    oscillator.frequency.setValueAtTime(frequency, startTimeSeconds);
 
-    gainNode.gain.setValueAtTime(0.0001, now);
-    gainNode.gain.exponentialRampToValueAtTime(0.25, now + 0.01);
+    gainNode.gain.setValueAtTime(0.0001, startTimeSeconds);
+    gainNode.gain.exponentialRampToValueAtTime(0.25, startTimeSeconds + 0.01);
     gainNode.gain.exponentialRampToValueAtTime(
       0.0001,
-      now + Math.max(0.03, durationSeconds)
+      startTimeSeconds + Math.max(0.03, durationSeconds)
     );
 
     oscillator.connect(gainNode);
-    gainNode.connect(ctx.destination);
+    gainNode.connect(getMasterGainNode());
 
-    oscillator.start(now);
-    oscillator.stop(now + Math.max(0.04, durationSeconds));
+    oscillator.start(startTimeSeconds);
+    oscillator.stop(startTimeSeconds + Math.max(0.04, durationSeconds));
   }
 
   /**
@@ -423,13 +476,119 @@
   }
 
   /**
+   * Returns note occupancy information for a given cell.
+   *
+   * @param {string} pitch
+   * @param {number} step
+   * @returns {{note: object | null, state: "empty" | "start" | "body"}}
+   */
+  function getNoteCellState(pitch, step) {
+    const note = findNoteAtPosition(noteEvents, pitch, step);
+
+    if (!note) {
+      return { note: null, state: "empty" };
+    }
+
+    return {
+      note,
+      state: note.startStep === step ? "start" : "body"
+    };
+  }
+
+  /**
+   * Starts a drag operation by creating a new note.
+   *
+   * @param {string} pitch
+   * @param {number} step
+   */
+  function beginNoteDrag(pitch, step) {
+    try {
+      const newNote = createNote({
+        id: `note-${nextNoteId}`,
+        pitch,
+        startStep: step,
+        length: 1
+      });
+
+      nextNoteId += 1;
+
+      noteEvents = addNote(
+        noteEvents,
+        newNote,
+        STEP_COUNT,
+        ALLOWED_PITCHES
+      );
+
+      selectedNoteId = newNote.id;
+      dragState = {
+        noteId: newNote.id,
+        pitch,
+        anchorStep: step
+      };
+      suppressClickAfterDrag = true;
+
+      saveNoteEventsToStorage();
+      updateSequencerGrid();
+      setStatus("Dragging new note...");
+    } catch (error) {
+      console.warn(error);
+      setStatus(error.message);
+    }
+  }
+
+  /**
+   * Updates the currently dragged note length.
+   *
+   * @param {number} step
+   */
+  function updateNoteDrag(step) {
+    if (!dragState) {
+      return;
+    }
+
+    const newLength = Math.max(1, step - dragState.anchorStep + 1);
+
+    try {
+      noteEvents = resizeNote(
+        noteEvents,
+        dragState.noteId,
+        newLength,
+        STEP_COUNT,
+        ALLOWED_PITCHES
+      );
+
+      saveNoteEventsToStorage();
+      updateSequencerGrid();
+      setStatus(`Dragging note length: ${newLength}`);
+    } catch (error) {
+      console.warn(error);
+      setStatus(error.message);
+    }
+  }
+
+  /**
+   * Ends the active drag operation.
+   */
+  function endNoteDrag() {
+    if (!dragState) {
+      return;
+    }
+
+    dragState = null;
+    saveNoteEventsToStorage();
+    updateSequencerGrid();
+    setStatus("Note created.");
+  }
+
+  /**
    * Handles note editing interactions for a clicked cell.
    *
    * Behavior:
-   * - normal click on empty cell: create note
-   * - normal click on occupied cell: remove note
-   * - Shift + click on occupied cell: extend note by 1 step
-   * - Alt + click on occupied cell: shrink note by 1 step
+   * - click on empty cell: create note
+   * - click on note: select note
+   * - click on selected note: remove note
+   * - Shift + click on note: extend note by 1 step
+   * - Alt + click on note: shrink note by 1 step
    *
    * @param {MouseEvent} event
    * @param {string} pitch
@@ -440,30 +599,52 @@
 
     try {
       if (existingNote && event.shiftKey) {
+        const newLength = existingNote.length + 1;
+
         noteEvents = resizeNote(
           noteEvents,
           existingNote.id,
-          existingNote.length + 1,
+          newLength,
           STEP_COUNT,
           ALLOWED_PITCHES
         );
+        selectedNoteId = existingNote.id;
         saveNoteEventsToStorage();
-        renderSequencer();
-        setStatus("Note length increased.");
+        updateSequencerGrid();
+        setStatus(`Note length increased to ${newLength}.`);
         return;
       }
 
       if (existingNote && event.altKey) {
+        const newLength = existingNote.length - 1;
+
         noteEvents = resizeNote(
           noteEvents,
           existingNote.id,
-          existingNote.length - 1,
+          newLength,
           STEP_COUNT,
           ALLOWED_PITCHES
         );
+        selectedNoteId = existingNote.id;
         saveNoteEventsToStorage();
-        renderSequencer();
-        setStatus("Note length decreased.");
+        updateSequencerGrid();
+        setStatus(`Note length decreased to ${newLength}.`);
+        return;
+      }
+
+      if (existingNote) {
+        if (selectedNoteId === existingNote.id) {
+          noteEvents = removeNote(noteEvents, existingNote.id);
+          selectedNoteId = null;
+          saveNoteEventsToStorage();
+          updateSequencerGrid();
+          setStatus("Note removed.");
+        } else {
+          selectedNoteId = existingNote.id;
+          updateSequencerGrid();
+          setStatus("Note selected.");
+        }
+
         return;
       }
 
@@ -476,23 +657,32 @@
         ALLOWED_PITCHES
       );
 
+      const createdNote = findNoteAtPosition(noteEvents, pitch, step);
+      selectedNoteId = createdNote ? createdNote.id : null;
+
       saveNoteEventsToStorage();
-      renderSequencer();
+      updateSequencerGrid();
+      setStatus("Note created.");
     } catch (error) {
       console.warn(error);
-      setStatus(error.message);
+
+      if (error.message.includes("overlap")) {
+        setStatus("Cannot resize note: overlap on the same pitch.");
+      } else if (error.message.includes("Invalid")) {
+        setStatus("Cannot resize note: out of bounds.");
+      } else {
+        setStatus(error.message);
+      }
     }
   }
 
   /**
-   * Renders the current event collection using the existing step grid UI.
-   *
-   * A cell is shown as active when any note occupies that pitch/step position.
-   * Notes that start at the current cell receive "note-start", while cells
-   * covered by the rest of the note receive "note-continue".
+   * Builds the static sequencer grid structure once.
    */
-  function renderSequencer() {
+  function buildSequencerGrid() {
     sequencerEl.innerHTML = "";
+    cellElements = [];
+
     sequencerEl.style.gridTemplateColumns = `100px repeat(${STEP_COUNT}, 64px)`;
 
     const topLeftSpacer = document.createElement("div");
@@ -506,11 +696,13 @@
       sequencerEl.appendChild(header);
     }
 
-    NOTES.forEach((noteRow) => {
+    NOTES.forEach((noteRow, rowIndex) => {
       const label = document.createElement("div");
       label.className = "note-label";
       label.textContent = noteRow.name;
       sequencerEl.appendChild(label);
+
+      cellElements[rowIndex] = [];
 
       for (let step = 0; step < STEP_COUNT; step += 1) {
         const cell = document.createElement("button");
@@ -518,82 +710,179 @@
         cell.className = "step-cell";
         cell.setAttribute("aria-label", `${noteRow.name} step ${step + 1}`);
 
-        const occupyingNote = findNoteAtPosition(noteEvents, noteRow.name, step);
-
-        if (occupyingNote) {
-          cell.classList.add("active");
-
-          if (occupyingNote.startStep === step) {
-            cell.classList.add("note-start");
-          } else {
-            cell.classList.add("note-continue");
+        cell.addEventListener("mousedown", (event) => {
+          if (event.button !== 0) {
+            return;
           }
-        }
 
-        if (step === currentStep && isPlaying) {
-          cell.classList.add("current-step");
-        }
+          const existingNote = findNoteAtPosition(noteEvents, noteRow.name, step);
+
+          if (!existingNote && !event.shiftKey && !event.altKey) {
+            event.preventDefault();
+            beginNoteDrag(noteRow.name, step);
+          }
+        });
+
+        cell.addEventListener("mouseenter", () => {
+          if (!dragState) {
+            return;
+          }
+
+          if (dragState.pitch !== noteRow.name) {
+            return;
+          }
+
+          updateNoteDrag(step);
+        });
 
         cell.addEventListener("click", (event) => {
+          if (suppressClickAfterDrag) {
+            suppressClickAfterDrag = false;
+            return;
+          }
+
+          if (dragState) {
+            return;
+          }
+
           handleCellClick(event, noteRow.name, step);
         });
 
+        cellElements[rowIndex][step] = cell;
         sequencerEl.appendChild(cell);
       }
     });
   }
 
   /**
+   * Updates cell classes to reflect notes, selection and playhead.
+   */
+  function updateSequencerGrid() {
+    for (let row = 0; row < NOTES.length; row += 1) {
+      const pitch = NOTES[row].name;
+
+      for (let step = 0; step < STEP_COUNT; step += 1) {
+        const cell = cellElements[row]?.[step];
+
+        if (!cell) {
+          continue;
+        }
+
+        const { note, state } = getNoteCellState(pitch, step);
+
+        cell.classList.remove(
+          "active",
+          "note-start",
+          "note-continue",
+          "current-step",
+          "selected-note"
+        );
+
+        if (note) {
+          cell.classList.add("active");
+          cell.classList.add(state === "start" ? "note-start" : "note-continue");
+
+          if (note.id === selectedNoteId) {
+            cell.classList.add("selected-note");
+          }
+        }
+
+        if (step === currentStep && isPlaying) {
+          cell.classList.add("current-step");
+        }
+      }
+    }
+  }
+  /**
+   * Converts a target performance.now() timestamp into AudioContext time.
+   *
+   * @param {number} targetPerformanceTimeMs
+   * @param {number} nowPerformanceTimeMs
+   * @param {number} nowAudioTimeSeconds
+   * @returns {number}
+   */
+  function toScheduledAudioTime(
+    targetPerformanceTimeMs,
+    nowPerformanceTimeMs,
+    nowAudioTimeSeconds
+  ) {
+    return (
+      nowAudioTimeSeconds +
+      (targetPerformanceTimeMs - nowPerformanceTimeMs) / 1000
+    );
+  }
+  /**
    * Executes the current sequencer step and advances the playhead.
    *
-   * Playback now uses note events:
+   * Playback uses note events:
    * - notes are queried by start step
    * - each note's pitch is converted to frequency
    * - note length affects audible duration
+   *
+   * @param {number} actualTimeMs
+   * @param {number} idealTimeMs
    */
-  function executeStep(actualTimeMs, idealTimeMs) {
+    /**
+   * Schedules the current sequencer step at a precise audio time
+   * and advances the playhead.
+   *
+   * @param {number} actualTimeMs
+   * @param {number} idealTimeMs
+   * @param {number} scheduledAudioTimeSeconds
+   */
+  function executeStep(actualTimeMs, idealTimeMs, scheduledAudioTimeSeconds) {
     recordStepExecution(actualTimeMs, idealTimeMs);
 
-    const notesStartingNow = getNotesStartingAtStep(noteEvents, currentStep);
+    const stepToPlay = currentStep;
+    const notesStartingNow = getNotesStartingAtStep(noteEvents, stepToPlay);
 
     for (const noteEvent of notesStartingNow) {
-      playFrequency(
+      playFrequencyAtTime(
         getFrequencyForPitch(noteEvent.pitch),
-        noteEvent.length
+        noteEvent.length,
+        scheduledAudioTimeSeconds
       );
     }
 
-    renderSequencer();
+    updateSequencerGrid();
     currentStep = getNextStep(currentStep, STEP_COUNT);
   }
-
-  /**
+    /**
    * Polling function used by setInterval.
    *
-   * The scheduler checks real time against the ideal due time
-   * and executes overdue steps without chaining drift.
+   * The scheduler looks ahead into the near future and schedules
+   * upcoming steps using the AudioContext clock.
    */
   function schedulerPoll() {
     if (!isPlaying) {
       return;
     }
 
+    const ctx = getAudioContext();
     const nowMs = performance.now();
+    const nowAudioTimeSeconds = ctx.currentTime;
     const expectedIntervalMs = readStepDurationMs();
+
     timingStats.expectedIntervalMs = expectedIntervalMs;
 
-    let executedSteps = 0;
-    const maxCatchUpSteps = 8;
+    let scheduledSteps = 0;
+    const maxScheduledStepsPerPoll = 8;
 
     while (
-      nowMs >= schedulerState.nextStepDueTimeMs &&
-      executedSteps < maxCatchUpSteps
+      schedulerState.nextStepDueTimeMs <= nowMs + LOOKAHEAD_MS &&
+      scheduledSteps < maxScheduledStepsPerPoll
     ) {
       const dueTimeMs = schedulerState.nextStepDueTimeMs;
-      executeStep(nowMs, dueTimeMs);
+      const scheduledAudioTimeSeconds = toScheduledAudioTime(
+        dueTimeMs,
+        nowMs,
+        nowAudioTimeSeconds
+      );
+
+      executeStep(nowMs, dueTimeMs, scheduledAudioTimeSeconds);
 
       schedulerState.nextStepDueTimeMs += expectedIntervalMs;
-      executedSteps += 1;
+      scheduledSteps += 1;
     }
 
     renderTimingStats();
@@ -620,17 +909,13 @@
     }, SCHEDULER_POLL_MS);
   }
 
-  /**
-   * Starts loop playback using the ideal session clock.
-   *
-   * @returns {Promise<void>}
-   */
-  async function startSequencer() {
+    async function startSequencer() {
     if (isPlaying) {
       return;
     }
 
     await ensureAudioReady();
+    unmuteMasterOutput();
 
     const startTimeMs = performance.now();
 
@@ -641,48 +926,49 @@
     resetTimingStats(startTimeMs);
 
     setStatus("Playing...");
-    renderSequencer();
+    updateSequencerGrid();
 
     startPollingScheduler();
     schedulerPoll();
   }
 
-  /**
-   * Stops playback and resets the playhead.
-   */
   function stopSequencer() {
     isPlaying = false;
     currentStep = 0;
     clearPlaybackInterval();
+    muteMasterOutput();
     setStatus("Stopped.");
-    renderSequencer();
+    updateSequencerGrid();
   }
 
-  /**
-   * Clears all note events, persists the empty collection,
-   * and resets the playhead.
-   */
-  function clearPattern() {
+    function clearPattern() {
     noteEvents = [];
+    selectedNoteId = null;
+    dragState = null;
+    suppressClickAfterDrag = false;
+    muteMasterOutput();
     saveNoteEventsToStorage();
 
     currentStep = 0;
     setStatus("Pattern cleared.");
-    renderSequencer();
+    updateSequencerGrid();
   }
 
-  /**
-   * Restarts scheduling state after a BPM change.
-   *
-   * For measurement clarity, changing BPM during playback starts
-   * a fresh timing session.
-   */
-  function restartSchedulerWithCurrentTempo() {
-    const restartTimeMs = performance.now();
+    function restartSchedulerWithCurrentTempo() {
+    muteMasterOutput();
+
+    const restartTimeMs = performance.now() + 20;
 
     resetSchedulerState(restartTimeMs);
     resetTimingStats(restartTimeMs);
     startPollingScheduler();
+
+    window.setTimeout(() => {
+      if (isPlaying) {
+        unmuteMasterOutput();
+        schedulerPoll();
+      }
+    }, 20);
   }
 
   playButton.addEventListener("click", () => {
@@ -711,10 +997,18 @@
   });
 
   noteLengthSelect.addEventListener("change", () => {
-    setStatus(`Note length set to ${noteLengthSelect.value} step(s).`);
+    setStatus(`Default note length set to ${noteLengthSelect.value} step(s).`);
+  });
+
+  window.addEventListener("mouseup", () => {
+    if (dragState) {
+      endNoteDrag();
+    }
   });
 
   timingStats.expectedIntervalMs = readStepDurationMs();
   renderTimingStats();
-  renderSequencer();
+  buildSequencerGrid();
+  updateSequencerGrid();
+  setStatus("Ready. Click to create/select. Drag on empty cells to draw notes.");
 })();
